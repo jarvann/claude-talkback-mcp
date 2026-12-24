@@ -179,16 +179,21 @@ function pickFreshVoice(pool: Voice[], forEngine: Engine): Voice | undefined {
   return pickRandom(fresh.length ? fresh : pool);
 }
 
-let initialized = false;
+let initPromise: Promise<void> | null = null;
 
 /**
  * On first use in a repo: reuse the voice saved for this repo, or (if none)
  * randomly pick one and save it. An explicit env pin always wins and is never
- * overwritten. Safe to call repeatedly — only the first call does work.
+ * overwritten. Safe to call repeatedly — the work runs once per engine, and
+ * callers that arrive while it is still running wait for it. Without that wait,
+ * a line spoken during startup would see no voice yet, which VoiceBox treats as
+ * "no profiles" and answers by dropping to SAPI for the session.
  */
-export async function ensureInitialized(): Promise<void> {
-  if (initialized) return;
-  initialized = true;
+export function ensureInitialized(): Promise<void> {
+  return (initPromise ??= initializeVoice());
+}
+
+async function initializeVoice(): Promise<void> {
   try {
     if (engine === "elevenlabs") {
       if (ELEVEN_ENV_VOICE || !hasElevenKey()) return; // pinned, or can't list — keep current
@@ -496,7 +501,42 @@ async function fetchEleven(text: string, voiceId: string, signal: AbortSignal): 
 // VoiceBox generates to a local file, then serves it: POST /generate returns a
 // generation id, GET /audio/{id} returns the bytes. Generation is local model
 // inference — expect a second or three per line, not ElevenLabs-fast.
+//
+// The time limit covers every request and body read, not just the gaps between
+// polls: the queue is serial, so one hung request would silence every line
+// behind it. (AbortSignal.any would do this, but needs Node 20.3; we support 18.)
 async function fetchVoicebox(
+  text: string,
+  profileId: string | null,
+  signal: AbortSignal,
+): Promise<{ audio: Buffer; ext: string }> {
+  const limit = new AbortController();
+  let timedOut = false;
+  const onAbort = () => limit.abort();
+  if (signal.aborted) limit.abort();
+  signal.addEventListener("abort", onAbort, { once: true });
+  const timer = setTimeout(() => {
+    timedOut = true;
+    limit.abort();
+  }, VOICEBOX_TIMEOUT_MS);
+  try {
+    return await generateVoicebox(text, profileId, limit.signal);
+  } catch (err) {
+    if (timedOut && !signal.aborted) {
+      throw new VoiceboxError(
+        `generation timed out after ${Math.round(VOICEBOX_TIMEOUT_MS / 1000)}s ` +
+          `(first run loads the model, which can take minutes)`,
+        "http_error", // one line only: a slow model load shouldn't end the session's voice
+      );
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+
+async function generateVoicebox(
   text: string,
   profileId: string | null,
   signal: AbortSignal,
@@ -546,8 +586,7 @@ async function fetchVoicebox(
   // and an empty audio_path, and /audio/{id} 500s until the clip exists. Model
   // inference takes seconds; the very first call after launch also has to load
   // ~4GB of weights onto the GPU, which is far slower. So poll rather than
-  // assuming the audio is ready.
-  const deadline = Date.now() + VOICEBOX_TIMEOUT_MS;
+  // assuming the audio is ready; the caller's time limit ends the loop.
   for (;;) {
     if (signal.aborted) throw new DOMException("aborted", "AbortError");
     const res = await call(`/audio/${id}`);
@@ -559,13 +598,6 @@ async function fetchVoicebox(
     // Anything other than "not ready yet" is a real failure worth surfacing.
     if (res.status !== 404 && res.status !== 500) {
       throw new VoiceboxError(`audio: HTTP ${res.status}`, "http_error");
-    }
-    if (Date.now() > deadline) {
-      throw new VoiceboxError(
-        `generation timed out after ${Math.round(VOICEBOX_TIMEOUT_MS / 1000)}s ` +
-          `(first run loads the model, which can take minutes)`,
-        "http_error",
-      );
     }
     await new Promise((r) => setTimeout(r, VOICEBOX_POLL_MS));
   }
@@ -694,9 +726,12 @@ async function playLocked(spec: Spec | null, input: Buffer, abort: AbortControll
 async function pump(): Promise<void> {
   if (playing) return;
   playing = true;
-  await ensureInitialized();
   while (queue.length > 0) {
-    const item = queue.shift()!;
+    // Per line, not once per drain: set_engine can switch engines while an earlier
+    // line is still playing, and the new engine needs its voice before it speaks.
+    await ensureInitialized();
+    const item = queue.shift();
+    if (!item) break; // the queue was cleared (barge-in) while we waited
     const abort = new AbortController();
     currentAbort = abort;
     try {
@@ -794,7 +829,7 @@ export function getEngine(): Engine {
 export function setEngine(e: string): boolean {
   if (e !== "sapi" && e !== "elevenlabs" && e !== "voicebox") return false;
   engine = e;
-  initialized = false; // re-run voice pick/restore for the new engine on next speak
+  initPromise = null; // re-run voice pick/restore for the new engine on next speak
   return true;
 }
 
