@@ -74,6 +74,19 @@ const voiceboxProfileLanguage = new Map();
 function voiceboxEngineFor(profileId) {
     return voiceboxProfileEngine.get(profileId) ?? VOICEBOX_ENGINE;
 }
+// OpenAI-compatible speech config: any self-hosted server that implements
+// POST /audio/speech (Kokoro-FastAPI, Speaches, LocalAI, ...). URL and model have
+// no safe default because both depend on the server.
+const OPENAI_URL = process.env.TALKBACK_OPENAI_URL?.trim().replace(/\/+$/, "") || null;
+const OPENAI_MODEL = process.env.TALKBACK_OPENAI_MODEL?.trim() || null;
+const OPENAI_ENV_VOICE = process.env.TALKBACK_OPENAI_VOICE?.trim() || null; // explicit per-repo pin
+const OPENAI_KEY = process.env.TALKBACK_OPENAI_API_KEY?.trim() || null;
+const OPENAI_SPEED = envFloat("TALKBACK_OPENAI_SPEED", 1, 0.25, 4);
+// Generous, because a CPU-only server can generate several times slower than
+// real time, and the first request may also have to load the model.
+// Capped below the 300 s after which Node's fetch gives up on its own.
+const OPENAI_TIMEOUT_MS = envInt("TALKBACK_OPENAI_TIMEOUT_MS", 180_000, 5_000, 290_000);
+const OPENAI_LIST_TIMEOUT_MS = 3_000; // the first spoken line can wait on the voice list
 // Mutable runtime state.
 // The OS's built-in voice is always the default: it's free, offline, and works
 // everywhere with no setup. ElevenLabs and VoiceBox are opt-in via
@@ -83,6 +96,11 @@ let engine = process.env.TALKBACK_ENGINE || "sapi";
 let sapiVoice = process.env.TALKBACK_VOICE?.trim() || null;
 let elevenVoiceId = ELEVEN_ENV_VOICE ?? ELEVEN_FALLBACK_VOICE;
 let voiceboxProfileId = VOICEBOX_ENV_PROFILE;
+let openaiVoice = OPENAI_ENV_VOICE;
+let openaiVoiceError = null; // why the last voice lookup failed
+let openaiFailure = null; // why the session dropped to SAPI, for check_setup
+let openaiLastError = null; // why the latest line fell back, for check_setup
+let openaiTimeouts = 0; // speech requests in a row that got no complete answer
 // ---- per-repo voice persistence ---------------------------------------------
 // Each repo (keyed by the directory Claude Code launched us in) remembers the
 // voice it was assigned, so it keeps the same "teammate" voice across restarts.
@@ -114,14 +132,22 @@ function saveRepoVoice(forEngine, voice) {
 const pickRandom = (arr) => arr.length ? arr[Math.floor(Math.random() * arr.length)] : undefined;
 // Voices safe to auto-assign: on ElevenLabs, only free-tier "premade" voices
 // (professional/library voices 402 on free plans). VoiceBox: any profile with
-// an id. SAPI: all installed voices.
+// an id. OpenAI-compatible: English voices when the server labels languages
+// (Kokoro also ships French, Japanese, ... voices that mangle English text), else
+// every voice. SAPI: all installed voices.
 function usablePool(voices) {
     if (engine === "elevenlabs") {
         return voices.filter((v) => (v.category ?? "premade") === "premade" && v.id);
     }
     if (engine === "voicebox")
         return voices.filter((v) => v.id);
+    if (engine === "openai")
+        return preferEnglish(voices);
     return voices;
+}
+function preferEnglish(voices) {
+    const english = voices.filter((v) => v.culture?.startsWith("en"));
+    return english.length ? english : voices;
 }
 const voiceToken = (v, forEngine) => forEngine === "sapi" ? v.name : v.id ?? "";
 /** Voice tokens already assigned to OTHER repos for a given engine. */
@@ -187,6 +213,11 @@ async function initializeVoice() {
                 saveRepoVoice("voicebox", pick.id);
                 process.stderr.write(`[talkback] auto-assigned this repo the VoiceBox profile "${pick.name}"\n`);
             }
+        }
+        else if (engine === "openai") {
+            if (OPENAI_ENV_VOICE)
+                return; // pinned via env — keep
+            await loadOpenAIVoice();
         }
         else {
             if (sapiVoice)
@@ -560,6 +591,165 @@ export async function voiceboxHealth() {
         };
     }
 }
+// These messages reach the log and check_setup, and a server may echo the key.
+const withoutOpenAIKey = (text) => OPENAI_KEY ? text.replaceAll(OPENAI_KEY, "[key]") : text;
+class OpenAIError extends Error {
+    code;
+    constructor(message, code) {
+        super(withoutOpenAIKey(message));
+        this.code = code;
+    }
+}
+// Missing settings, no known voice, an unreachable or hung server, or a rejected
+// key would fail every line the same way, so those drop to SAPI for the session.
+// Anything else, including a single timeout, only falls back for the one line.
+function isFatalOpenAIError(err) {
+    return err instanceof OpenAIError && err.code !== "timeout" && err.code !== "http_error";
+}
+function openaiFallbackNotice(err) {
+    const code = err instanceof OpenAIError ? err.code : "http_error";
+    if (code === "not_configured")
+        return "The speech server isn't fully configured, so I'm using the local voice.";
+    if (code === "no_voice")
+        return "The speech server doesn't list its voices and none is set, so I'm using the local voice.";
+    if (code === "unreachable")
+        return "I can't reach the speech server, so I'm switching to the local voice.";
+    if (code === "hung")
+        return "The speech server isn't responding, so I'm switching to the local voice.";
+    if (code === "unauthorized")
+        return "The speech server rejected the API key, so I'm switching to the local voice.";
+    return "The speech server hit a snag, switching to the local voice.";
+}
+function openaiAuth() {
+    if (!OPENAI_KEY)
+        return {};
+    if (/[^\t\x20-\x7e\x80-\xff]/.test(OPENAI_KEY)) {
+        throw new OpenAIError("TALKBACK_OPENAI_API_KEY contains a line break or another character that can't be sent", "not_configured");
+    }
+    return { authorization: `Bearer ${OPENAI_KEY}` };
+}
+const isOpenAIKeyRejected = (status) => status === 401 || status === 403;
+/** A connection that was dropped midway says nothing about the next line; a refused one does. */
+function openaiNetworkError(err) {
+    const { message, cause } = err;
+    const dropped = ["ECONNRESET", "EPIPE", "UND_ERR_SOCKET"].includes(cause?.code ?? "");
+    return dropped
+        ? new OpenAIError(`${OPENAI_URL} dropped the connection`, "http_error")
+        : new OpenAIError(`can't reach ${OPENAI_URL}: ${message}`, "unreachable");
+}
+/**
+ * Load this repo's voice: the current or saved one, else a fresh pick from the
+ * server's list. A failure is kept: a line waiting on this lookup reports it, see
+ * fetchOpenAI(), and a later line looks again first, see pump().
+ */
+async function loadOpenAIVoice() {
+    const current = openaiVoice;
+    const saved = current ?? loadRepoVoice("openai");
+    openaiVoiceError = null;
+    let voices = [];
+    try {
+        voices = await listOpenAIVoices();
+    }
+    catch (err) {
+        if (!saved) {
+            openaiVoiceError = err;
+            return;
+        }
+        /* can't check the saved voice right now, so trust it */
+    }
+    if (openaiVoice !== current)
+        return; // set_voice ran while we waited
+    // Voices are saved per repo, not per server, so after switching servers the
+    // saved one may not exist any more and would be rejected on every line.
+    if (saved && (voices.length === 0 || voices.some((v) => v.id === saved))) {
+        openaiVoice = saved;
+        return;
+    }
+    const pick = pickFreshVoice(preferEnglish(voices), "openai");
+    if (!pick) {
+        openaiVoiceError = new OpenAIError("the server lists no voices; set TALKBACK_OPENAI_VOICE", "no_voice");
+        return;
+    }
+    openaiVoice = pick.name;
+    saveRepoVoice("openai", pick.name);
+    process.stderr.write(`[talkback] auto-assigned this repo the voice "${pick.name}" (${pick.gender ?? "?"})\n`);
+}
+// The time limit covers the headers and the body: the queue is serial, so one
+// hung request would silence every line behind it. (AbortSignal.any would do
+// this, but needs Node 20.3; we support 18.)
+async function fetchOpenAI(text, lineVoice, signal) {
+    const missing = missingOpenAISettings();
+    if (missing.length)
+        throw new OpenAIError(`${missing.join(" and ")} not set`, "not_configured");
+    const voice = lineVoice || openaiVoice;
+    if (!voice)
+        throw openaiVoiceError ?? new OpenAIError("no voice picked", "no_voice");
+    const limit = new AbortController();
+    let timedOut = false;
+    const onAbort = () => limit.abort();
+    if (signal.aborted)
+        limit.abort();
+    signal.addEventListener("abort", onAbort, { once: true });
+    const timer = setTimeout(() => {
+        timedOut = true;
+        limit.abort();
+    }, OPENAI_TIMEOUT_MS);
+    try {
+        const audio = await requestOpenAISpeech(text, voice, limit.signal);
+        openaiTimeouts = 0;
+        return audio;
+    }
+    catch (err) {
+        if (signal.aborted)
+            throw err; // interrupted, which says nothing about the server
+        if (!timedOut) {
+            openaiTimeouts = 0;
+            throw err;
+        }
+        // One slow line can happen. After two in a row, every queued line would wait
+        // out the full limit too.
+        openaiTimeouts++;
+        const after = `timed out after ${Math.round(OPENAI_TIMEOUT_MS / 1000)}s`;
+        throw openaiTimeouts < 2
+            ? new OpenAIError(after, "timeout")
+            : new OpenAIError(`${after}, ${openaiTimeouts} times in a row`, "hung");
+    }
+    finally {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", onAbort);
+    }
+}
+async function requestOpenAISpeech(text, voice, signal) {
+    let res;
+    try {
+        res = await fetch(`${OPENAI_URL}/audio/speech`, {
+            method: "POST",
+            headers: { "content-type": "application/json", accept: "audio/mpeg", ...openaiAuth() },
+            body: JSON.stringify({
+                model: OPENAI_MODEL,
+                input: text,
+                voice,
+                response_format: "mp3",
+                speed: OPENAI_SPEED,
+            }),
+            signal,
+        });
+    }
+    catch (err) {
+        if (err instanceof OpenAIError || err?.name === "AbortError")
+            throw err;
+        throw openaiNetworkError(err);
+    }
+    if (!res.ok) {
+        // Remove the key before cutting, or a cut through it would leave a part behind.
+        const body = withoutOpenAIKey(await res.text().catch(() => ""));
+        throw new OpenAIError(`HTTP ${res.status} ${body.slice(0, 160)}`, isOpenAIKeyRejected(res.status) ? "unauthorized" : "http_error");
+    }
+    const audio = Buffer.from(await res.arrayBuffer());
+    if (!audio.length)
+        throw new OpenAIError("the server sent no audio", "http_error");
+    return audio;
+}
 // ---- cross-process audio lock ----------------------------------------------
 // Every Claude Code window runs its own talkback process. Without coordination
 // they'd play audio simultaneously and talk over each other. A shared lockfile
@@ -671,6 +861,9 @@ async function pump() {
         return;
     playing = true;
     while (queue.length > 0) {
+        // A voice lookup that failed earlier, e.g. at startup, may work by now.
+        if (engine === "openai" && !openaiVoice && openaiVoiceError)
+            initPromise = null;
         // Per line, not once per drain: set_engine can switch engines while an earlier
         // line is still playing, and the new engine needs its voice before it speaks.
         // Repeat if the engine was switched during the wait, or the line would go to the
@@ -686,13 +879,17 @@ async function pump() {
         const abort = new AbortController();
         currentAbort = abort;
         try {
-            if (engine === "elevenlabs" || engine === "voicebox") {
+            if (engine === "elevenlabs" || engine === "voicebox" || engine === "openai") {
                 const remote = engine; // pinned: `engine` may flip to sapi on a fatal error below
                 let audio = null;
                 let ext = "mp3";
                 try {
                     if (remote === "elevenlabs") {
                         audio = await fetchEleven(item.text, item.voice || elevenVoiceId, abort.signal);
+                    }
+                    else if (remote === "openai") {
+                        audio = await fetchOpenAI(item.text, item.voice, abort.signal);
+                        openaiLastError = null;
                     }
                     else {
                         const clip = await fetchVoicebox(item.text, item.voice || voiceboxProfileId, abort.signal);
@@ -703,12 +900,24 @@ async function pump() {
                 catch (err) {
                     if (abort.signal.aborted)
                         continue;
-                    const fatal = remote === "elevenlabs" ? isFatalElevenError(err) : isFatalVoiceboxError(err);
+                    const fatal = remote === "elevenlabs"
+                        ? isFatalElevenError(err)
+                        : remote === "openai"
+                            ? isFatalOpenAIError(err)
+                            : isFatalVoiceboxError(err);
                     process.stderr.write(`[talkback] ${remote} failed (${err.message})` +
                         (fatal ? " — auto-switching to SAPI for the session\n" : "; SAPI for this line\n"));
+                    if (remote === "openai")
+                        openaiLastError = err.message;
                     if (fatal) {
                         engine = "sapi"; // stay on SAPI; stop retrying the dead backend
-                        const notice = remote === "elevenlabs" ? fallbackNotice(err) : voiceboxFallbackNotice(err);
+                        if (remote === "openai")
+                            openaiFailure = err.message;
+                        const notice = remote === "elevenlabs"
+                            ? fallbackNotice(err)
+                            : remote === "openai"
+                                ? openaiFallbackNotice(err)
+                                : voiceboxFallbackNotice(err);
                         await playLocked(sapiSpec(null), Buffer.from(notice, "utf8"), abort);
                     }
                 }
@@ -771,9 +980,12 @@ export function getEngine() {
 }
 /** Switch engine at runtime. Returns false for an unknown engine name. */
 export function setEngine(e) {
-    if (e !== "sapi" && e !== "elevenlabs" && e !== "voicebox")
+    if (e !== "sapi" && e !== "elevenlabs" && e !== "voicebox" && e !== "openai")
         return false;
     engine = e;
+    openaiFailure = null; // a deliberate choice, and a fresh attempt if it's openai
+    openaiLastError = null;
+    openaiTimeouts = 0;
     initPromise = null; // re-run voice pick/restore for the new engine on next speak
     return true;
 }
@@ -890,6 +1102,76 @@ async function listVoiceboxVoices() {
         gender: genderFromPresetVoiceId(p.preset_voice_id),
     }));
 }
+// Kokoro's voice ids encode language and gender in the prefix: "af_heart" is
+// American English female, "bm_george" British English male, "ff_siwis" French.
+const KOKORO_LANGS = {
+    a: "en-US", b: "en-GB", e: "es", f: "fr", h: "hi", i: "it", j: "ja", p: "pt-BR", z: "zh",
+};
+const KOKORO_VOICE_ID = /^([a-z])([fm])_/;
+function openaiCompatibleVoice(name) {
+    const m = name.match(KOKORO_VOICE_ID);
+    if (!m)
+        return { name, id: name };
+    return { name, id: name, culture: KOKORO_LANGS[m[1]], gender: m[2] === "f" ? "female" : "male" };
+}
+// The protocol has no voice-listing endpoint, but several servers expose
+// GET /audio/voices: Kokoro-FastAPI returns {"voices": [{"id": "af_heart"}, ...]},
+// Speaches adds a "language" per voice. Returns [] when the server has no such
+// list, and throws when it couldn't be asked.
+async function listOpenAIVoices() {
+    if (!OPENAI_URL)
+        throw new OpenAIError("TALKBACK_OPENAI_URL not set", "not_configured");
+    let body;
+    try {
+        const res = await fetch(`${OPENAI_URL}/audio/voices`, {
+            headers: openaiAuth(),
+            signal: AbortSignal.timeout(OPENAI_LIST_TIMEOUT_MS),
+        });
+        if (isOpenAIKeyRejected(res.status)) {
+            throw new OpenAIError(`voice list: HTTP ${res.status}`, "unauthorized");
+        }
+        if (res.status === 429 || res.status >= 500) {
+            throw new OpenAIError(`voice list: HTTP ${res.status}`, "http_error");
+        }
+        if (!res.ok)
+            return [];
+        body = await res.text();
+    }
+    catch (err) {
+        if (err instanceof OpenAIError)
+            throw err;
+        if (err?.name === "TimeoutError")
+            throw new OpenAIError("voice list timed out", "timeout");
+        throw openaiNetworkError(err);
+    }
+    let entries;
+    try {
+        entries = JSON.parse(body)?.voices;
+    }
+    catch {
+        /* not JSON, so not a voice list */
+    }
+    if (!Array.isArray(entries))
+        return [];
+    let listed = [];
+    for (const v of entries) {
+        const name = typeof v === "string" ? v : v?.id ?? v?.name;
+        if (!name)
+            continue;
+        const voice = openaiCompatibleVoice(name);
+        if (typeof v !== "string" && v.language && !voice.culture)
+            voice.culture = v.language;
+        listed.push(voice);
+    }
+    // Speaches lists the voices of every installed model without saying which model
+    // each belongs to, and Kokoro rejects the ones that aren't its own.
+    if (/kokoro/i.test(OPENAI_MODEL ?? "")) {
+        const kokoro = listed.filter((v) => KOKORO_VOICE_ID.test(v.name));
+        if (kokoro.length)
+            listed = kokoro;
+    }
+    return listed;
+}
 /** Enumerate voices for the active engine. */
 export async function listVoices() {
     try {
@@ -897,6 +1179,8 @@ export async function listVoices() {
             return await listElevenVoices();
         if (engine === "voicebox")
             return await listVoiceboxVoices();
+        if (engine === "openai")
+            return await listOpenAIVoices();
         return await listSapiVoices();
     }
     catch (err) {
@@ -929,6 +1213,10 @@ function applyVoice(v) {
             return;
         voiceboxProfileId = v.id;
         saveRepoVoice("voicebox", v.id);
+    }
+    else if (engine === "openai") {
+        openaiVoice = v.name;
+        saveRepoVoice("openai", v.name);
     }
     else {
         sapiVoice = v.name;
@@ -972,6 +1260,8 @@ export function getActiveVoice() {
         return elevenVoiceId;
     if (engine === "voicebox")
         return voiceboxProfileId;
+    if (engine === "openai")
+        return openaiVoice;
     return sapiVoice;
 }
 /** The currently active voice, with gender if known. */
@@ -991,6 +1281,7 @@ export async function getRepoRegistry() {
     const state = loadRepoState();
     const elevenById = new Map();
     const voiceboxById = new Map();
+    const openaiByName = new Map();
     const sapiByName = new Map();
     try {
         if (hasElevenKey())
@@ -1010,6 +1301,14 @@ export async function getRepoRegistry() {
         /* voicebox app not running — fall back to raw ids */
     }
     try {
+        if (OPENAI_URL)
+            for (const v of await listOpenAIVoices())
+                openaiByName.set(v.name, v);
+    }
+    catch {
+        /* speech server unavailable; its voice ids are readable anyway */
+    }
+    try {
         for (const v of await listSapiVoices())
             sapiByName.set(v.name, v);
     }
@@ -1025,7 +1324,9 @@ export async function getRepoRegistry() {
             ? elevenById.get(token)
             : eng === "voicebox"
                 ? voiceboxById.get(token)
-                : sapiByName.get(token);
+                : eng === "openai"
+                    ? openaiByName.get(token)
+                    : sapiByName.get(token);
         rows.push({
             repo,
             engine: eng,
@@ -1048,7 +1349,39 @@ export function backendInfo() {
         const model = VOICEBOX_ENGINE || "profile default";
         return `voicebox (url=${VOICEBOX_URL}, model=${model}, profile=${voiceboxProfileId ?? "none yet — auto-picks from the app's profiles"})`;
     }
+    if (engine === "openai") {
+        return (`openai (url=${OPENAI_URL ?? "MISSING"}, voice=${openaiVoice ?? "not picked yet"}, ` +
+            `model=${OPENAI_MODEL ?? "MISSING"}, key=${OPENAI_KEY ? "set" : "none"})`);
+    }
     return `sapi (voice=${sapiVoice ?? "system default"}, rate=${RATE}) on ${PLATFORM}`;
+}
+function missingOpenAISettings() {
+    const missing = [];
+    if (!OPENAI_URL)
+        missing.push("TALKBACK_OPENAI_URL");
+    if (!OPENAI_MODEL)
+        missing.push("TALKBACK_OPENAI_MODEL");
+    return missing;
+}
+/**
+ * Setup report for the OpenAI-compatible engine. Also non-empty after that engine
+ * dropped to SAPI, so the reason stays visible for the rest of the session.
+ */
+export function openaiSetupLines() {
+    if (engine !== "openai" && !openaiFailure)
+        return [];
+    const lines = [
+        `Speech server: ${OPENAI_URL ?? "MISSING ❌ (set TALKBACK_OPENAI_URL)"}`,
+        `Speech model:  ${OPENAI_MODEL ?? "MISSING ❌ (set TALKBACK_OPENAI_MODEL)"}`,
+        `Speech voice:  ${openaiVoice ?? "none yet (picked from the server's list, or set TALKBACK_OPENAI_VOICE)"}`,
+        `Speech key:    ${OPENAI_KEY ? "set" : "none (only needed if the server asks for one)"}`,
+    ];
+    if (openaiFailure)
+        lines.push(`Using the built-in voice because: ${openaiFailure}`);
+    else if (openaiLastError) {
+        lines.push(`The last line used the built-in voice because: ${openaiLastError}`);
+    }
+    return lines;
 }
 function commandExists(cmd) {
     if (!cmd)
@@ -1066,7 +1399,7 @@ function requiredBackend(forEngine) {
         return {
             cmd: POWERSHELL,
             install: null,
-            note: "PowerShell (built into Windows) drives both SAPI speech and ElevenLabs playback — no extra install.",
+            note: "PowerShell (built into Windows) drives SAPI speech and audio playback — no extra install.",
         };
     }
     if (PLATFORM === "macos") {
@@ -1074,7 +1407,7 @@ function requiredBackend(forEngine) {
             ? {
                 cmd: "ffplay",
                 install: "brew install ffmpeg",
-                note: "ElevenLabs/VoiceBox audio playback uses ffplay (part of ffmpeg).",
+                note: "ElevenLabs, VoiceBox and OpenAI-compatible playback uses ffplay (part of ffmpeg).",
             }
             : { cmd: "say", install: null, note: "Local speech uses the built-in macOS 'say' command." };
     }
@@ -1083,7 +1416,7 @@ function requiredBackend(forEngine) {
             ? {
                 cmd: "ffplay",
                 install: "sudo apt install ffmpeg",
-                note: "ElevenLabs/VoiceBox audio playback uses ffplay (part of ffmpeg).",
+                note: "ElevenLabs, VoiceBox and OpenAI-compatible playback uses ffplay (part of ffmpeg).",
             }
             : { cmd: "espeak", install: "sudo apt install espeak", note: "Local speech uses espeak." };
     }
