@@ -5,7 +5,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## Commands
 
 ```bash
-npm run build      # tsc -> dist/
+npm run build      # version check, then tsc -> dist/
 npm run dev        # tsc --watch
 npm run typecheck  # tsc --noEmit
 npm start          # node dist/index.js (speaks over stdio; expects an MCP client)
@@ -21,11 +21,15 @@ Because Claude Code loads MCP servers at startup, a rebuilt server is not live u
 
 Three files. `src/index.ts` is a thin MCP shell: it registers the tools, formats their text output, and connects a `StdioServerTransport`. `src/tts.ts` holds voice/engine behavior and all mutable state in module-level variables (`engine`, `sapiVoice`, `elevenVoiceId`). `src/ducking.ts` is self-contained and knows nothing about engines or voices. There is one server process per Claude Code window.
 
-The `INSTRUCTIONS` string in `index.ts` is the product. It is sent to Claude Code on connect and is what actually produces the conversational, milestone-narrating behavior — the tools are just plumbing. Editing it changes how every user's Claude talks; keep it in sync with the README's "How the conversational behavior works" section.
+The repo is also a Claude Code plugin: `.claude-plugin/plugin.json` (manifest, plus `userConfig`, the settings prompted in `/plugin`), `mcpServers` in `plugin.json` (starts `dist/index.js` and maps every `userConfig` value onto the env vars below; deliberately not a root `.mcp.json`, which Claude Code would also load as this repo's project config), and `skills/talk/SKILL.md` (`/talkback:talk`). A new env var that users should set from the plugin needs a matching `userConfig` entry and `mcpServers` env mapping. Check with `claude plugin validate .`; load a working copy with `claude --plugin-dir .`. Blank plugin values arrive as empty strings, so env parsing must treat "" (and unknown values) as "use the default"; literal `${user_config.…}` placeholders are dropped at the top of `tts.ts`. The version lives in `package.json` (which `index.ts` reads) and `plugin.json`; `npm run build` fails when they differ.
+
+The instructions in `index.ts` are the product. They are sent to Claude Code on connect and are what actually produce the conversational, milestone-narrating behavior — the tools are just plumbing. They are assembled from three parts, in this order: a line stating whether voice starts on or off, `TOOL_REFERENCE` in `index.ts` (always sent), and the talking style (`instructions/default.md`, read at startup relative to `dist/`, shipped in the npm package via `files`; replaced wholesale by `TALKBACK_INSTRUCTIONS_FILE`). Claude Code cuts server instructions at 4,096 characters, so the style stays last and the default total must leave room. Editing `instructions/default.md` changes how every user's Claude talks; keep it in sync with the README's "How the conversational behavior works" section.
+
+Talk on/off (`set_talk`, `TALKBACK_STARTUP`) lives in `tts.ts`. `auto` starts muted only when neither the active engine (`engineAvailability()`: audio tool present, plus a key or a reachable server) nor the built-in voice can play: a fallback voice is preferred over silence. It decides again on `set_engine`, until the user makes a choice with `set_talk`. While off, the `speak` handler returns without queueing.
 
 ### Engines and the platform split
 
-`Engine` is `"sapi" | "elevenlabs"`. Despite the name, **`sapi` means "the OS's built-in free TTS"** — Windows SAPI via PowerShell, macOS `say`, or Linux `espeak`. It's the universal fallback and the only engine that speaks text directly; ElevenLabs fetches MP3 bytes and hands them to a separate player process.
+`Engine` is `"sapi" | "elevenlabs" | "openai"`. Despite the name, **`sapi` means "the OS's built-in free TTS"** — Windows SAPI via PowerShell, macOS `say`, or Linux `espeak`. It's the universal fallback and the only engine that speaks text directly; ElevenLabs and `openai` fetch MP3 bytes and hand them to a separate player process. `openai` targets any server implementing OpenAI's `POST /audio/speech` (OpenAI itself, or a self-hosted Kokoro-FastAPI via `TALKBACK_OPENAI_URL`); the generic `OPENAI_API_KEY` is only sent when that URL is OpenAI's own.
 
 `PLATFORM` is detected once at load (`wsl` is Linux with "microsoft" in `/proc/version`). WSL is the primary target and reaches Windows audio by shelling out to `powershell.exe` — no audio passthrough needed. That's why the spec builders branch on platform rather than on engine.
 
