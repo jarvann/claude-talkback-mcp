@@ -35,7 +35,7 @@ const STATE_DIR = process.env.TALKBACK_STATE_DIR || join(homedir(), ".claude-tal
 // PID means an instance only ever reclaims journals whose owner is dead.
 const STATE_FILE = join(STATE_DIR, `ducked-${process.pid}.json`);
 /** Escape for embedding in a single-quoted PowerShell string. */
-const psQuote = (s) => s.replace(/'/g, "''");
+export const psQuote = (s) => s.replace(/['\u2018\u2019\u201A\u201B]/g, "$&$&");
 /**
  * The path as PowerShell must address it. Under WSL that's a \\wsl.localhost
  * UNC path, so the Windows-side script can reach the Linux filesystem.
