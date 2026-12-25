@@ -955,6 +955,30 @@ async function playLocked(spec: Spec | null, input: Buffer, abort: AbortControll
   }
 }
 
+// Why the session moved to the built-in voice for lack of an audio player, for
+// check_setup: by then the active engine is "sapi" and looks fine.
+let playerFallbackReason: string | null = null;
+
+export function playerFallback(): string | null {
+  return playerFallbackReason;
+}
+
+/** Without a player for the engine's audio, move the session to the built-in voice if that can play. */
+function switchIfPlayerMissing(): void {
+  if (engine === "sapi") return;
+  const player = checkDependencies();
+  if (player.found || !checkDependencies("sapi").found) return;
+  playerFallbackReason =
+    `${engine} needs "${player.backend}", which isn't installed, so the built-in voice is used.` +
+    (player.install ? ` To fix: ${player.install}, then switch back with set_engine.` : "");
+  process.stderr.write(`[talkback] ${playerFallbackReason}\n`);
+  engine = "sapi";
+  initPromise = null; // pick/restore the built-in voice
+  queue.unshift({
+    text: `Heads up, the audio player ${player.backend} isn't installed, so I'm using the built-in voice.`,
+  });
+}
+
 async function pump(): Promise<void> {
   if (playing) return;
   playing = true;
@@ -967,6 +991,7 @@ async function pump(): Promise<void> {
     // new engine with no voice picked.
     let ready: Promise<void>;
     do {
+      switchIfPlayerMissing();
       ready = ensureInitialized();
       await ready;
     } while (ready !== initPromise);
@@ -1094,6 +1119,8 @@ export function setEngine(e: string): boolean {
   openaiFailure = null; // a deliberate choice, and a fresh attempt if it's openai
   openaiLastError = null;
   openaiTimeouts = 0;
+  playerFallbackReason = null;
+  depCache.delete(e); // its player may have been installed since the last check
   initPromise = null; // re-run voice pick/restore for the new engine on next speak
   return true;
 }
@@ -1576,5 +1603,9 @@ export function missingDependencyWarning(forEngine: Engine = engine): string | n
   const s = checkDependencies(forEngine);
   if (s.found) return null;
   const how = s.install ? ` Install it with: ${s.install}` : "";
-  return `Audio backend "${s.backend}" wasn't found on this ${s.platform} system, so speech can't play.${how}`;
+  const effect =
+    forEngine !== "sapi" && checkDependencies("sapi").found
+      ? "so the built-in voice is used instead"
+      : "so speech can't play";
+  return `Audio backend "${s.backend}" wasn't found on this ${s.platform} system, ${effect}.${how}`;
 }
