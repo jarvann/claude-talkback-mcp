@@ -226,6 +226,8 @@ to the local voice and `check_setup` will report the app unreachable. Two fixes:
 | `TALKBACK_VOICEBOX_URL` | `http://127.0.0.1:17493` | Where the VoiceBox app's local API lives. Point it at the Windows host IP when talkback runs in WSL without mirrored networking. |
 | `TALKBACK_VOICEBOX_PROFILE` | auto-picked per repo | Pin a specific voice-profile id. An explicit pin always wins and is never overwritten. |
 | `TALKBACK_VOICEBOX_ENGINE` | `luxtts` | Which model generates the audio. LuxTTS is ~50× faster than the app's Qwen default and still clones. Set to `""` to use the profile's own setting. |
+| `TALKBACK_VOICEBOX_TIMEOUT_MS` | `180000` | Longest to wait for one line, `5000`–`900000`. The first line after the app starts also loads the model, which can be slow. |
+| `TALKBACK_VOICEBOX_POLL_MS` | `400` | How often to check whether the clip is ready, `100`–`5000`. |
 
 ### A note on free-tier ElevenLabs
 

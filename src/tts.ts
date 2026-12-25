@@ -98,6 +98,8 @@ const VOICEBOX_ENGINE = (process.env.TALKBACK_VOICEBOX_ENGINE ?? "luxtts").trim(
 // supports engine 'kokoro'"). Cloned profiles have no such constraint. Populated
 // from /profiles, so we only ever request an engine the profile will accept.
 const voiceboxProfileEngine = new Map<string, string | null>();
+// Each profile's language, also from /profiles. /generate assumes English if it isn't sent.
+const voiceboxProfileLanguage = new Map<string, string>();
 
 /** The engine to request for a profile: its locked one if preset, else our default. */
 function voiceboxEngineFor(profileId: string): string {
@@ -213,11 +215,14 @@ async function initializeVoice(): Promise<void> {
     } else if (engine === "voicebox") {
       if (VOICEBOX_ENV_PROFILE) return; // pinned via env — keep
       const saved = loadRepoVoice("voicebox");
-      if (saved) {
+      const voices = await listVoices();
+      // Keep the saved profile unless the app's list shows it was deleted. An empty
+      // list proves nothing: listVoices also returns one when the app is unreachable.
+      if (saved && (voices.length === 0 || voices.some((v) => v.id === saved))) {
         voiceboxProfileId = saved;
         return;
       }
-      const pick = pickFreshVoice(usablePool(await listVoices()), "voicebox");
+      const pick = pickFreshVoice(usablePool(voices), "voicebox");
       if (pick?.id) {
         voiceboxProfileId = pick.id;
         saveRepoVoice("voicebox", pick.id);
@@ -542,6 +547,15 @@ async function generateVoicebox(
   signal: AbortSignal,
 ): Promise<{ audio: Buffer; ext: string }> {
   if (!profileId) {
+    // No profile was picked, either because there are none or because the app is down.
+    try {
+      await listVoiceboxVoices();
+    } catch (err) {
+      throw new VoiceboxError(
+        `can't list VoiceBox profiles at ${VOICEBOX_URL}: ${(err as Error).message}`,
+        "unreachable",
+      );
+    }
     throw new VoiceboxError("no voice profile — create one in the VoiceBox app", "no_profile");
   }
   const call = async (input: string, init?: RequestInit): Promise<Response> => {
@@ -556,8 +570,8 @@ async function generateVoicebox(
     }
   };
   // A preset profile only accepts its own engine, so learn the profile's type
-  // before choosing. Cheap localhost call, and only when we haven't seen it.
-  if (VOICEBOX_ENGINE && !voiceboxProfileEngine.has(profileId)) {
+  // (and language) before choosing. Cheap localhost call, and only when we haven't seen it.
+  if (!voiceboxProfileEngine.has(profileId)) {
     try {
       await listVoiceboxVoices();
     } catch {
@@ -565,6 +579,7 @@ async function generateVoicebox(
     }
   }
   const engineForProfile = voiceboxEngineFor(profileId);
+  const language = voiceboxProfileLanguage.get(profileId);
 
   const gen = await call("/generate", {
     method: "POST",
@@ -574,6 +589,7 @@ async function generateVoicebox(
       text,
       // Omitted entirely when blank, so the profile's own default applies.
       ...(engineForProfile ? { engine: engineForProfile } : {}),
+      ...(language ? { language } : {}),
     }),
   });
   if (!gen.ok) {
@@ -598,6 +614,14 @@ async function generateVoicebox(
     // Anything other than "not ready yet" is a real failure worth surfacing.
     if (res.status !== 404 && res.status !== 500) {
       throw new VoiceboxError(`audio: HTTP ${res.status}`, "http_error");
+    }
+    // The 500 looks the same whether the clip is pending or has failed; history tells them apart.
+    const info = await call(`/history/${id}`);
+    if (info.ok) {
+      const { status, error } = (await info.json()) as { status?: string; error?: string | null };
+      if (status === "failed") {
+        throw new VoiceboxError(`generation failed: ${error ?? "no reason given"}`, "http_error");
+      }
     }
     await new Promise((r) => setTimeout(r, VOICEBOX_POLL_MS));
   }
@@ -729,7 +753,13 @@ async function pump(): Promise<void> {
   while (queue.length > 0) {
     // Per line, not once per drain: set_engine can switch engines while an earlier
     // line is still playing, and the new engine needs its voice before it speaks.
-    await ensureInitialized();
+    // Repeat if the engine was switched during the wait, or the line would go to the
+    // new engine with no voice picked.
+    let ready: Promise<void>;
+    do {
+      ready = ensureInitialized();
+      await ready;
+    } while (ready !== initPromise);
     const item = queue.shift();
     if (!item) break; // the queue was cleared (barge-in) while we waited
     const abort = new AbortController();
@@ -899,6 +929,7 @@ async function listElevenVoices(): Promise<Voice[]> {
   if (elevenVoiceCache) return elevenVoiceCache;
   const res = await fetch("https://api.elevenlabs.io/v1/voices", {
     headers: { "xi-api-key": process.env.ELEVENLABS_API_KEY! },
+    signal: AbortSignal.timeout(5000), // pump() waits on this, so a hang would silence every line
   });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   const data = (await res.json()) as {
@@ -950,6 +981,7 @@ async function listVoiceboxVoices(): Promise<Voice[]> {
     // can be generated by any cloning-capable model. Remembered so we don't send
     // an engine the profile will reject -- see voiceboxEngineFor().
     voiceboxProfileEngine.set(p.id, p.voice_type === "preset" ? p.preset_engine ?? null : null);
+    if (p.language) voiceboxProfileLanguage.set(p.id, p.language);
   }
   return data.map((p) => ({
     name: p.name,
