@@ -4,6 +4,7 @@ import {
   duckingPlayerPS,
   duckingSapiPS,
   initDucking,
+  psQuote,
   sweepStrandedDucks,
 } from "./ducking.js";
 import { spawn, spawnSync } from "node:child_process";
@@ -152,11 +153,11 @@ const pickRandom = <T>(arr: T[]): T | undefined =>
 // Voices safe to auto-assign: on ElevenLabs, only free-tier "premade" voices
 // (professional/library voices 402 on free plans). VoiceBox: any profile with
 // an id. SAPI: all installed voices.
-function usablePool(voices: Voice[]): Voice[] {
-  if (engine === "elevenlabs") {
+function usablePool(voices: Voice[], forEngine: Engine): Voice[] {
+  if (forEngine === "elevenlabs") {
     return voices.filter((v) => (v.category ?? "premade") === "premade" && v.id);
   }
-  if (engine === "voicebox") return voices.filter((v) => v.id);
+  if (forEngine === "voicebox") return voices.filter((v) => v.id);
   return voices;
 }
 
@@ -204,7 +205,7 @@ async function initializeVoice(): Promise<void> {
         elevenVoiceId = saved;
         return;
       }
-      const pick = pickFreshVoice(usablePool(await listVoices()), "elevenlabs");
+      const pick = pickFreshVoice(usablePool(await listVoices("elevenlabs"), "elevenlabs"), "elevenlabs");
       if (pick?.id) {
         elevenVoiceId = pick.id;
         saveRepoVoice("elevenlabs", pick.id);
@@ -215,14 +216,14 @@ async function initializeVoice(): Promise<void> {
     } else if (engine === "voicebox") {
       if (VOICEBOX_ENV_PROFILE) return; // pinned via env — keep
       const saved = loadRepoVoice("voicebox");
-      const voices = await listVoices();
+      const voices = await listVoices("voicebox");
       // Keep the saved profile unless the app's list shows it was deleted. An empty
       // list proves nothing: listVoices also returns one when the app is unreachable.
       if (saved && (voices.length === 0 || voices.some((v) => v.id === saved))) {
         voiceboxProfileId = saved;
         return;
       }
-      const pick = pickFreshVoice(usablePool(voices), "voicebox");
+      const pick = pickFreshVoice(usablePool(voices, "voicebox"), "voicebox");
       if (pick?.id) {
         voiceboxProfileId = pick.id;
         saveRepoVoice("voicebox", pick.id);
@@ -237,7 +238,7 @@ async function initializeVoice(): Promise<void> {
         sapiVoice = saved;
         return;
       }
-      const pick = pickFreshVoice(usablePool(await listVoices()), "sapi");
+      const pick = pickFreshVoice(usablePool(await listVoices("sapi"), "sapi"), "sapi");
       if (pick) {
         sapiVoice = pick.name;
         saveRepoVoice("sapi", pick.name);
@@ -283,7 +284,7 @@ function sapiSpec(voice: string | null): Spec | null {
           args: ["-NoProfile", "-Command", duckingSapiPS(voice, RATE)],
         };
       }
-      const select = voice ? `try { $s.SelectVoice('${voice.replace(/'/g, "''")}') } catch {}; ` : "";
+      const select = voice ? `try { $s.SelectVoice('${psQuote(voice)}') } catch {}; ` : "";
       const ps =
         "Add-Type -AssemblyName System.Speech; " +
         "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; " +
@@ -347,7 +348,7 @@ function audioPlayerSpec(ext: string): Spec | null {
 let playing = false;
 let currentChild: ChildProcess | null = null;
 let currentAbort: AbortController | null = null;
-const queue: Array<{ text: string; voice?: string }> = [];
+const queue: Array<{ text: string; voice?: EngineVoice }> = [];
 
 function runPlayer(spec: Spec | null, input: Buffer, abort: AbortController): Promise<void> {
   return new Promise((resolve) => {
@@ -764,18 +765,21 @@ async function pump(): Promise<void> {
     if (!item) break; // the queue was cleared (barge-in) while we waited
     const abort = new AbortController();
     currentAbort = abort;
+    const lineEngine = engine; // pinned: `engine` can change while this line is in progress
+    // A voice only means something to the engine it was resolved for.
+    const voice = item.voice?.engine === lineEngine ? item.voice.token : undefined;
     try {
-      if (engine === "elevenlabs" || engine === "voicebox") {
-        const remote = engine; // pinned: `engine` may flip to sapi on a fatal error below
+      if (lineEngine === "elevenlabs" || lineEngine === "voicebox") {
+        const remote = lineEngine;
         let audio: Buffer | null = null;
         let ext = "mp3";
         try {
           if (remote === "elevenlabs") {
-            audio = await fetchEleven(item.text, item.voice || elevenVoiceId, abort.signal);
+            audio = await fetchEleven(item.text, voice || elevenVoiceId, abort.signal);
           } else {
             const clip = await fetchVoicebox(
               item.text,
-              item.voice || voiceboxProfileId,
+              voice || voiceboxProfileId,
               abort.signal,
             );
             audio = clip.audio;
@@ -803,7 +807,7 @@ async function pump(): Promise<void> {
           await playLocked(sapiSpec(null), Buffer.from(item.text, "utf8"), abort);
         }
       } else {
-        await playLocked(sapiSpec(item.voice ?? sapiVoice), Buffer.from(item.text, "utf8"), abort);
+        await playLocked(sapiSpec(voice ?? sapiVoice), Buffer.from(item.text, "utf8"), abort);
       }
     } catch (err) {
       if (!abort.signal.aborted) {
@@ -817,9 +821,15 @@ async function pump(): Promise<void> {
   playing = false;
 }
 
+/** A resolved voice: a SAPI name, ElevenLabs voice_id or VoiceBox profile id, and whose it is. */
+export interface EngineVoice {
+  engine: Engine;
+  token: string;
+}
+
 export interface SpeakOptions {
   interrupt?: boolean;
-  voice?: string; // SAPI voice name, or resolved ElevenLabs voice_id
+  voice?: EngineVoice;
 }
 
 /** Queue a line to be spoken. Returns immediately (non-blocking). */
@@ -994,10 +1004,10 @@ async function listVoiceboxVoices(): Promise<Voice[]> {
 }
 
 /** Enumerate voices for the active engine. */
-export async function listVoices(): Promise<Voice[]> {
+export async function listVoices(forEngine: Engine = engine): Promise<Voice[]> {
   try {
-    if (engine === "elevenlabs") return await listElevenVoices();
-    if (engine === "voicebox") return await listVoiceboxVoices();
+    if (forEngine === "elevenlabs") return await listElevenVoices();
+    if (forEngine === "voicebox") return await listVoiceboxVoices();
     return await listSapiVoices();
   } catch (err) {
     process.stderr.write(`[talkback] listVoices failed: ${(err as Error).message}\n`);
@@ -1014,19 +1024,20 @@ function matchVoice(voices: Voice[], query: string): Voice | null {
   );
 }
 
-/** Resolve a query to a concrete voice token for the active engine WITHOUT changing the default. */
-export async function resolveVoice(query: string): Promise<string | null> {
-  const match = matchVoice(await listVoices(), query);
-  if (!match) return null;
-  return engine === "sapi" ? match.name : match.id ?? null;
+/** Resolve a query to a concrete voice for the active engine WITHOUT changing the default. */
+export async function resolveVoice(query: string): Promise<EngineVoice | null> {
+  const forEngine = engine; // read once: it can change while the list loads
+  const match = matchVoice(await listVoices(forEngine), query);
+  const token = match && voiceToken(match, forEngine);
+  return token ? { engine: forEngine, token } : null;
 }
 
-function applyVoice(v: Voice): void {
-  if (engine === "elevenlabs") {
+function applyVoice(v: Voice, forEngine: Engine): void {
+  if (forEngine === "elevenlabs") {
     if (!v.id) return;
     elevenVoiceId = v.id;
     saveRepoVoice("elevenlabs", v.id);
-  } else if (engine === "voicebox") {
+  } else if (forEngine === "voicebox") {
     if (!v.id) return;
     voiceboxProfileId = v.id;
     saveRepoVoice("voicebox", v.id);
@@ -1046,8 +1057,9 @@ function applyVoice(v: Voice): void {
  */
 export async function setVoice(query: string): Promise<Voice | null> {
   const q = query.trim().toLowerCase();
-  const voices = await listVoices();
-  const pool = usablePool(voices);
+  const forEngine = engine; // read once: it can change while the list loads
+  const voices = await listVoices(forEngine);
+  const pool = usablePool(voices, forEngine);
   const wantGender = /\bfemale\b|\bwoman\b/.test(q)
     ? "female"
     : /\bmale\b|\bman\b/.test(q)
@@ -1064,7 +1076,7 @@ export async function setVoice(query: string): Promise<Voice | null> {
   }
   if (!match) match = matchVoice(voices, query); // explicit name/id (may be non-premade)
   if (!match) return null;
-  applyVoice(match);
+  applyVoice(match, forEngine);
   return match;
 }
 

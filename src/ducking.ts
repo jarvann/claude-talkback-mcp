@@ -39,7 +39,7 @@ const STATE_DIR = process.env.TALKBACK_STATE_DIR || join(homedir(), ".claude-tal
 const STATE_FILE = join(STATE_DIR, `ducked-${process.pid}.json`);
 
 /** Escape for embedding in a single-quoted PowerShell string. */
-const psQuote = (s: string) => s.replace(/'/g, "''");
+export const psQuote = (s: string) => s.replace(/['\u2018\u2019\u201A\u201B]/g, "$&$&");
 
 /**
  * The path as PowerShell must address it. Under WSL that's a \\wsl.localhost

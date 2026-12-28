@@ -1,4 +1,4 @@
-import { duckingEnabled, duckingInfo, duckingPlayerPS, duckingSapiPS, initDucking, sweepStrandedDucks, } from "./ducking.js";
+import { duckingEnabled, duckingInfo, duckingPlayerPS, duckingSapiPS, initDucking, psQuote, sweepStrandedDucks, } from "./ducking.js";
 import { spawn, spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync, mkdirSync, openSync, closeSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
@@ -115,11 +115,11 @@ const pickRandom = (arr) => arr.length ? arr[Math.floor(Math.random() * arr.leng
 // Voices safe to auto-assign: on ElevenLabs, only free-tier "premade" voices
 // (professional/library voices 402 on free plans). VoiceBox: any profile with
 // an id. SAPI: all installed voices.
-function usablePool(voices) {
-    if (engine === "elevenlabs") {
+function usablePool(voices, forEngine) {
+    if (forEngine === "elevenlabs") {
         return voices.filter((v) => (v.category ?? "premade") === "premade" && v.id);
     }
-    if (engine === "voicebox")
+    if (forEngine === "voicebox")
         return voices.filter((v) => v.id);
     return voices;
 }
@@ -163,7 +163,7 @@ async function initializeVoice() {
                 elevenVoiceId = saved;
                 return;
             }
-            const pick = pickFreshVoice(usablePool(await listVoices()), "elevenlabs");
+            const pick = pickFreshVoice(usablePool(await listVoices("elevenlabs"), "elevenlabs"), "elevenlabs");
             if (pick?.id) {
                 elevenVoiceId = pick.id;
                 saveRepoVoice("elevenlabs", pick.id);
@@ -174,14 +174,14 @@ async function initializeVoice() {
             if (VOICEBOX_ENV_PROFILE)
                 return; // pinned via env — keep
             const saved = loadRepoVoice("voicebox");
-            const voices = await listVoices();
+            const voices = await listVoices("voicebox");
             // Keep the saved profile unless the app's list shows it was deleted. An empty
             // list proves nothing: listVoices also returns one when the app is unreachable.
             if (saved && (voices.length === 0 || voices.some((v) => v.id === saved))) {
                 voiceboxProfileId = saved;
                 return;
             }
-            const pick = pickFreshVoice(usablePool(voices), "voicebox");
+            const pick = pickFreshVoice(usablePool(voices, "voicebox"), "voicebox");
             if (pick?.id) {
                 voiceboxProfileId = pick.id;
                 saveRepoVoice("voicebox", pick.id);
@@ -196,7 +196,7 @@ async function initializeVoice() {
                 sapiVoice = saved;
                 return;
             }
-            const pick = pickFreshVoice(usablePool(await listVoices()), "sapi");
+            const pick = pickFreshVoice(usablePool(await listVoices("sapi"), "sapi"), "sapi");
             if (pick) {
                 sapiVoice = pick.name;
                 saveRepoVoice("sapi", pick.name);
@@ -234,7 +234,7 @@ function sapiSpec(voice) {
                     args: ["-NoProfile", "-Command", duckingSapiPS(voice, RATE)],
                 };
             }
-            const select = voice ? `try { $s.SelectVoice('${voice.replace(/'/g, "''")}') } catch {}; ` : "";
+            const select = voice ? `try { $s.SelectVoice('${psQuote(voice)}') } catch {}; ` : "";
             const ps = "Add-Type -AssemblyName System.Speech; " +
                 "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; " +
                 select +
@@ -685,17 +685,20 @@ async function pump() {
             break; // the queue was cleared (barge-in) while we waited
         const abort = new AbortController();
         currentAbort = abort;
+        const lineEngine = engine; // pinned: `engine` can change while this line is in progress
+        // A voice only means something to the engine it was resolved for.
+        const voice = item.voice?.engine === lineEngine ? item.voice.token : undefined;
         try {
-            if (engine === "elevenlabs" || engine === "voicebox") {
-                const remote = engine; // pinned: `engine` may flip to sapi on a fatal error below
+            if (lineEngine === "elevenlabs" || lineEngine === "voicebox") {
+                const remote = lineEngine;
                 let audio = null;
                 let ext = "mp3";
                 try {
                     if (remote === "elevenlabs") {
-                        audio = await fetchEleven(item.text, item.voice || elevenVoiceId, abort.signal);
+                        audio = await fetchEleven(item.text, voice || elevenVoiceId, abort.signal);
                     }
                     else {
-                        const clip = await fetchVoicebox(item.text, item.voice || voiceboxProfileId, abort.signal);
+                        const clip = await fetchVoicebox(item.text, voice || voiceboxProfileId, abort.signal);
                         audio = clip.audio;
                         ext = clip.ext;
                     }
@@ -722,7 +725,7 @@ async function pump() {
                 }
             }
             else {
-                await playLocked(sapiSpec(item.voice ?? sapiVoice), Buffer.from(item.text, "utf8"), abort);
+                await playLocked(sapiSpec(voice ?? sapiVoice), Buffer.from(item.text, "utf8"), abort);
             }
         }
         catch (err) {
@@ -891,11 +894,11 @@ async function listVoiceboxVoices() {
     }));
 }
 /** Enumerate voices for the active engine. */
-export async function listVoices() {
+export async function listVoices(forEngine = engine) {
     try {
-        if (engine === "elevenlabs")
+        if (forEngine === "elevenlabs")
             return await listElevenVoices();
-        if (engine === "voicebox")
+        if (forEngine === "voicebox")
             return await listVoiceboxVoices();
         return await listSapiVoices();
     }
@@ -910,21 +913,21 @@ function matchVoice(voices, query) {
         voices.find((v) => v.name.toLowerCase().includes(q)) ??
         null);
 }
-/** Resolve a query to a concrete voice token for the active engine WITHOUT changing the default. */
+/** Resolve a query to a concrete voice for the active engine WITHOUT changing the default. */
 export async function resolveVoice(query) {
-    const match = matchVoice(await listVoices(), query);
-    if (!match)
-        return null;
-    return engine === "sapi" ? match.name : match.id ?? null;
+    const forEngine = engine; // read once: it can change while the list loads
+    const match = matchVoice(await listVoices(forEngine), query);
+    const token = match && voiceToken(match, forEngine);
+    return token ? { engine: forEngine, token } : null;
 }
-function applyVoice(v) {
-    if (engine === "elevenlabs") {
+function applyVoice(v, forEngine) {
+    if (forEngine === "elevenlabs") {
         if (!v.id)
             return;
         elevenVoiceId = v.id;
         saveRepoVoice("elevenlabs", v.id);
     }
-    else if (engine === "voicebox") {
+    else if (forEngine === "voicebox") {
         if (!v.id)
             return;
         voiceboxProfileId = v.id;
@@ -945,8 +948,9 @@ function applyVoice(v) {
  */
 export async function setVoice(query) {
     const q = query.trim().toLowerCase();
-    const voices = await listVoices();
-    const pool = usablePool(voices);
+    const forEngine = engine; // read once: it can change while the list loads
+    const voices = await listVoices(forEngine);
+    const pool = usablePool(voices, forEngine);
     const wantGender = /\bfemale\b|\bwoman\b/.test(q)
         ? "female"
         : /\bmale\b|\bman\b/.test(q)
@@ -964,7 +968,7 @@ export async function setVoice(query) {
         match = matchVoice(voices, query); // explicit name/id (may be non-premade)
     if (!match)
         return null;
-    applyVoice(match);
+    applyVoice(match, forEngine);
     return match;
 }
 export function getActiveVoice() {
