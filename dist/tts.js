@@ -3,6 +3,12 @@ import { spawn, spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync, mkdirSync, openSync, closeSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+// A plugin setting without a value can reach us as its literal placeholder, which
+// would pass for a real key or URL. Treat those as unset, before anything reads them.
+for (const [name, value] of Object.entries(process.env)) {
+    if (value?.includes("${user_config."))
+        delete process.env[name];
+}
 function detectPlatform() {
     if (process.platform === "win32")
         return "windows";
@@ -34,7 +40,7 @@ const envFloat = (name, def, lo, hi) => {
     return Number.isFinite(v) ? Math.max(lo, Math.min(hi, v)) : def;
 };
 const RATE = envInt("TALKBACK_RATE", 1, -10, 10);
-const MAX_CHARS = envInt("TALKBACK_MAX_CHARS", 600, 80, 4000);
+export const MAX_CHARS = envInt("TALKBACK_MAX_CHARS", 600, 80, 4000);
 // ElevenLabs config (key is Bring-Your-Own via env).
 const ELEVEN_MODEL = process.env.ELEVENLABS_MODEL || "eleven_flash_v2_5"; // fastest (~75ms), half-price
 const ELEVEN_FORMAT = process.env.ELEVENLABS_FORMAT || "mp3_44100_128";
@@ -92,7 +98,9 @@ const OPENAI_LIST_TIMEOUT_MS = 3_000; // the first spoken line can wait on the v
 // everywhere with no setup. ElevenLabs and VoiceBox are opt-in via
 // TALKBACK_ENGINE -- a present API key is NOT enough on its own, so nobody
 // starts spending credits (or waiting on local inference) without asking for it.
-let engine = process.env.TALKBACK_ENGINE || "sapi";
+const ENGINES = ["sapi", "elevenlabs", "voicebox", "openai"];
+const ENV_ENGINE = process.env.TALKBACK_ENGINE?.trim();
+let engine = ENV_ENGINE && ENGINES.includes(ENV_ENGINE) ? ENV_ENGINE : "sapi";
 let sapiVoice = process.env.TALKBACK_VOICE?.trim() || null;
 let elevenVoiceId = ELEVEN_ENV_VOICE ?? ELEVEN_FALLBACK_VOICE;
 let voiceboxProfileId = VOICEBOX_ENV_PROFILE;
@@ -983,7 +991,7 @@ export function getEngine() {
 }
 /** Switch engine at runtime. Returns false for an unknown engine name. */
 export function setEngine(e) {
-    if (e !== "sapi" && e !== "elevenlabs" && e !== "voicebox" && e !== "openai")
+    if (!ENGINES.includes(e))
         return false;
     engine = e;
     openaiFailure = null; // a deliberate choice, and a fresh attempt if it's openai
@@ -1452,4 +1460,80 @@ export function missingDependencyWarning(forEngine = engine) {
         return null;
     const how = s.install ? ` Install it with: ${s.install}` : "";
     return `Audio backend "${s.backend}" wasn't found on this ${s.platform} system, so speech can't play.${how}`;
+}
+const STARTUP = (() => {
+    const v = (process.env.TALKBACK_STARTUP ?? "").trim().toLowerCase();
+    return v === "on" || v === "off" ? v : "auto";
+})();
+const PROBE_TIMEOUT_MS = 2000;
+let talkEnabled = true;
+let talkReason = "";
+let talkFromAuto = false; // the current state was decided by "auto", not by the user
+/**
+ * Whether the active engine can speak here: its audio tool is installed and its
+ * key is set (ElevenLabs), its app runs (VoiceBox) or its server answers (openai).
+ */
+export async function engineAvailability() {
+    const deps = checkDependencies(engine);
+    if (!deps.found)
+        return { ok: false, reason: `audio backend "${deps.backend}" not found` };
+    if (engine === "elevenlabs" && !hasElevenKey()) {
+        return { ok: false, reason: "ELEVENLABS_API_KEY not set" };
+    }
+    if (engine === "voicebox") {
+        const health = await voiceboxHealth();
+        if (!health.ok)
+            return { ok: false, reason: `VoiceBox not reachable at ${VOICEBOX_URL}` };
+    }
+    if (engine === "openai") {
+        const missing = missingOpenAISettings();
+        if (missing.length)
+            return { ok: false, reason: `${missing.join(" and ")} not set` };
+        try {
+            // Any HTTP answer means the server is up; the status doesn't matter.
+            await fetch(OPENAI_URL, { signal: AbortSignal.timeout(PROBE_TIMEOUT_MS) });
+        }
+        catch {
+            return { ok: false, reason: `speech server ${OPENAI_URL} not reachable` };
+        }
+    }
+    return { ok: true, reason: `${engine} engine ready` };
+}
+/** Apply TALKBACK_STARTUP. Call once before the server announces its instructions. */
+export async function initTalkState() {
+    if (STARTUP === "on" || STARTUP === "off") {
+        talkEnabled = STARTUP === "on";
+        talkReason = `TALKBACK_STARTUP=${STARTUP}`;
+        return;
+    }
+    talkFromAuto = true;
+    await recheckAutoTalk();
+}
+/** Decide on/off again, e.g. after an engine switch. A choice made by the user stays. */
+export async function recheckAutoTalk() {
+    if (!talkFromAuto)
+        return;
+    const a = await engineAvailability();
+    if (!talkFromAuto)
+        return; // set_talk ran while we waited
+    const builtIn = checkDependencies("sapi").found;
+    talkEnabled = a.ok || builtIn;
+    talkReason = `auto: ${a.reason}${!a.ok && builtIn ? ", but the built-in voice is available" : ""}`;
+}
+export function isTalkEnabled() {
+    return talkEnabled;
+}
+export function talkStatus() {
+    return `${talkEnabled ? "on" : "off"} (${talkReason})`;
+}
+export function talkReasonText() {
+    return talkReason;
+}
+/** Turn voice on or off. Turning it off also cuts any line in progress. */
+export function setTalk(enabled) {
+    talkEnabled = enabled;
+    talkFromAuto = false;
+    talkReason = "set in this session";
+    if (!enabled)
+        stopSpeaking();
 }

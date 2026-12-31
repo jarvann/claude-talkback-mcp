@@ -1,7 +1,7 @@
 {
   "name": "claude-talkback-mcp",
   "version": "0.4.0",
-  "description": "MCP server that gives Claude Code a conversational voice — speaks short, peer-style summaries aloud, ducking your music so it's audible. Four engines (Windows SAPI, ElevenLabs, VoiceBox local AI, self-hosted OpenAI-compatible servers), works from WSL and native Windows.",
+  "description": "Gives Claude Code a conversational voice, as a Claude Code plugin or a plain MCP server: short spoken updates while the full transcript stays on screen, ducking your music so it's audible. Four engines (free OS voice, ElevenLabs, VoiceBox local AI, self-hosted OpenAI-compatible servers); switch it on and off in chat.",
   "license": "MIT",
   "author": "Cory Loriot",
   "homepage": "https://github.com/jarvann/claude-talkback-mcp#readme",
@@ -23,20 +23,25 @@
     "kokoro",
     "sapi",
     "voice",
-    "wsl"
+    "wsl",
+    "claude-code-plugin",
+    "openai",
+    "piper"
   ],
   "type": "module",
   "bin": {
     "claude-talkback-mcp": "dist/index.js"
   },
   "files": [
-    "dist"
+    "dist",
+    "instructions"
   ],
   "scripts": {
-    "build": "tsc",
+    "build": "npm run check-version && tsc",
     "start": "node dist/index.js",
     "dev": "tsc --watch",
     "typecheck": "tsc --noEmit",
+    "check-version": "node scripts/check-version.mjs",
     "prepublishOnly": "npm run build"
   },
   "engines": {

@@ -7,6 +7,13 @@ Gives Claude Code a **voice**. It speaks short, conversational, peer-style summa
 it's doing out your speakers — while the full detail still scrolls in the terminal as usual.
 Dual output: the screen has the transcript, the voice has the gist.
 
+- **Runs as a Claude Code plugin** — settings in the `/plugin` dialog, keys stored as
+  secrets, and `/talkback:talk on|off` to switch the voice in chat. The plain MCP-server
+  install still works.
+- **Your own talking style** — replace the built-in guidance on when and how to talk with your
+  own [instructions file](#your-own-talking-style).
+- **Quiet where it can't play** — on a machine where neither your engine nor the built-in voice
+  can produce sound, the voice starts off, so one shared setup doesn't nag there.
 - **Four engines, switch live:**
   - `sapi` — your OS's built-in voice, free and offline with zero setup: Windows SAPI, macOS
     `say`, or Linux `espeak`. (macOS `say` sounds surprisingly good — no API key needed.)
@@ -15,8 +22,8 @@ Dual output: the screen has the transcript, the voice has the gist.
     [VoiceBox](https://github.com/jamiepine/voicebox) app (Qwen3-TTS, Kokoro, Chatterbox, voice
     cloning) running on your machine. No API key, no quota — just have the app open.
   - `openai` — any self-hosted server with an OpenAI-compatible speech API, such as
-    [Kokoro-FastAPI](https://github.com/remsky/Kokoro-FastAPI): a natural voice that is free and
-    stays on your own machine.
+    Kokoro or Piper ([setup](#natural-local-voices-kokoro-piper)): a natural voice that is free
+    and stays on your own machine.
 - **A free built-in voice on every OS** — no API key required anywhere:
   - **Windows / WSL** — Windows SAPI. From WSL it reaches the Windows audio stack via
     `powershell.exe` (SAPI speaks directly; ElevenLabs MP3 plays through Windows MediaPlayer),
@@ -52,14 +59,15 @@ Hear the difference — click to listen/download (GitHub doesn't autoplay audio 
 
 | Tool | What it does |
 |------|--------------|
-| `speak` | Speak one or two short sentences. `interrupt:true` cuts off current speech; `voice` overrides for that line. |
+| `speak` | Read text aloud to you. `interrupt:true` cuts off current speech; `voice` overrides for that line. |
 | `stop_speaking` | Immediately silence and clear the queue. |
+| `set_talk` | Turn the voice on or off for this session. While off, `speak` says nothing. |
 | `list_voices` | List every voice available for the **active engine** (★ = active). |
 | `set_voice` | Set + remember the voice for this repo. Takes a name/id, a partial (`"jessica"`), a **gender** (`"female"`/`"male"` → random of that gender), or `"random"`. |
 | `set_engine` | Switch between `sapi`, `elevenlabs`, `voicebox`, and `openai` at runtime. |
-| `voice_status` | Report the active engine + current voice, including whether it's male or female. |
+| `voice_status` | Report the active engine + current voice (with gender when known), and whether talk is on. |
 | `list_repo_voices` | Show the central registry — which voice each repo/project has been assigned. |
-| `check_setup` | Report platform, engine, whether the required audio tool + key are installed (with fixes), and whether media ducking is active. |
+| `check_setup` | Report platform, engine, talk on/off and why, whether the required audio tool + key are installed (with fixes), and whether media ducking is active. |
 
 ## Requirements
 
@@ -67,6 +75,8 @@ This is a **Node/TypeScript** MCP server (no Python). Beyond Node, the only depe
 system audio tools — and Windows/WSL already ship them:
 
 - **Node.js ≥ 18.**
+- **Claude Code** with plugin support (`/plugin`) for the plugin install; any version with MCP
+  support for the MCP-only install.
 - **Windows or WSL** (primary target): nothing extra. PowerShell + the built-in Windows speech
   engine handle SAPI *and* ElevenLabs MP3 playback, and [media ducking](#ducking-your-music-windows--wsl)
   works here.
@@ -90,7 +100,47 @@ that's missing and how to install it, and every `speak` result warns you when a 
 > **Platform support:** built and tested for **WSL + Windows**. The macOS/Linux paths are
 > best-effort and less battle-tested; `check_setup` will tell you what's needed there.
 
-## Install
+## Use as a Claude Code plugin
+
+Settings in a dialog, keys stored as secrets, and a chat command to switch the voice.
+
+The `/plugin` dialog holds the settings: engine, voice at session start, an optional
+talking-instructions file, and each engine's voice, model, URL and keys. Keys are stored as
+secrets, not in your settings file. Restart Claude Code after changing settings.
+
+Enter your ElevenLabs key in the dialog even if `ELEVENLABS_API_KEY` is already set in your
+shell: the plugin passes its own value to the server, and a blank field replaces the shell's.
+The same goes for every other setting in the dialog.
+
+For a natural voice that stays on your machine, install [VoiceBox](https://voicebox.sh) and pick
+the `voicebox` engine, or set up a [local speech server](#natural-local-voices-kokoro-piper) and
+enter its URL and model in the dialog.
+
+The plugin adds a chat command:
+
+| Command | Effect |
+|---|---|
+| `/talkback:talk on` | Voice on. |
+| `/talkback:talk off` | Voice off; Claude stops calling `speak`. |
+| `/talkback:talk status` | Engine, voice, and whether talk is on. |
+| `/talkback:talk terse \| narrate \| discuss` | Fix how much Claude talks: the levels of the default style (see [below](#how-the-conversational-behavior-works)). |
+| `/talkback:talk auto` | Let Claude pick the level per turn again. |
+| `/talkback:talk <anything else>` | A free-form request (`shorter`, `only at the end`) or a mode from your own instructions file. |
+
+You can also just say "stop talking" or "talk to me".
+
+The plugin runs the same server as the MCP-only install, with no build step. Don't also
+register it with `claude mcp add`, or you'll get two voices.
+
+## Install as an MCP server only
+
+Register the server directly if your Claude Code has no plugin support, if you want it in one
+project only (`--scope project`, shared with your team through the project's `.mcp.json`), or if
+you'd rather manage updates through npm. Every feature works except the `/talkback:talk`
+command: switch the voice by asking instead ("stop talking"). Settings are the
+[env vars](#configuration-env-vars) below, passed with `--env`.
+
+### 1. Install the package
 
 ```bash
 npm install -g claude-talkback-mcp
@@ -115,7 +165,7 @@ npm install && npm run build
 
 </details>
 
-## Register with Claude Code
+### 2. Register with Claude Code
 
 `--scope user` makes it available in every project (use `--scope project` to scope to one repo).
 The **same commands work on native Windows/PowerShell** — the server auto-detects the environment.
@@ -186,41 +236,15 @@ to the local voice and `check_setup` will report the app unreachable. Two fixes:
 
   and register with `--env TALKBACK_VOICEBOX_URL="http://<gateway-ip>:17493"`.
 
-**With a local Kokoro voice (natural, free, nothing leaves your machine):**
+**With a [local speech server](#natural-local-voices-kokoro-piper)** (here Kokoro):
 
 ```bash
-docker run -d --name kokoro -p 127.0.0.1:8880:8880 ghcr.io/remsky/kokoro-fastapi-cpu:latest
-
 claude mcp add talkback --scope user \
   --env TALKBACK_ENGINE="openai" \
   --env TALKBACK_OPENAI_URL="http://127.0.0.1:8880/v1" \
   --env TALKBACK_OPENAI_MODEL="kokoro" \
   -- claude-talkback-mcp
 ```
-
-`list_voices` then shows Kokoro's voices with their gender (`af_heart`, `bm_george`, ...), and
-each repo auto-picks one like it does on the other engines. Use the `-gpu` image if you have an
-NVIDIA GPU. Any other server that implements `POST /v1/audio/speech` works the same way.
-
-Kokoro needs a reasonably fast CPU: on a weak or shared one it can generate speech slower than it
-plays, and lines fall further and further behind. [Piper](https://github.com/OHF-Voice/piper1-gpl)
-is far lighter and runs faster than real time almost anywhere, at some cost in naturalness.
-[Speaches](https://github.com/speaches-ai/speaches) serves it through the same API:
-
-```bash
-docker run -d --name speaches -p 127.0.0.1:8000:8000 ghcr.io/speaches-ai/speaches:latest-cpu
-curl -X POST http://127.0.0.1:8000/v1/models/speaches-ai/piper-en_US-lessac-medium   # download a voice
-
-claude mcp add talkback --scope user \
-  --env TALKBACK_ENGINE="openai" \
-  --env TALKBACK_OPENAI_URL="http://127.0.0.1:8000/v1" \
-  --env TALKBACK_OPENAI_MODEL="speaches-ai/piper-en_US-lessac-medium" \
-  -- claude-talkback-mcp
-```
-
-Each Piper model is a single voice, so with Piper you pick the voice through
-`TALKBACK_OPENAI_MODEL` and `set_voice` has no audible effect. Prefer `-medium` models: the
-`-high` ones are several times slower.
 
 > **Not installed globally?** Replace `claude-talkback-mcp` with either
 > `npx -y github:jarvann/claude-talkback-mcp` (no install), or — from a source checkout —
@@ -229,13 +253,67 @@ Each Piper model is a single voice, so with Piper you pick the voice through
 > Claude Code loads MCP servers at startup — after `mcp add` / changing env, **restart Claude
 > Code** (or `/mcp` → reconnect) for changes to take effect. Confirm with `/mcp`.
 
+## Natural local voices (Kokoro, Piper)
+
+The `openai` engine works with any server that implements OpenAI's `POST /v1/audio/speech`.
+Two self-hosted options give a natural voice that is free and never leaves your machine. Both
+work with either install route: plugin users enter the values in the `/plugin` dialog, MCP-only
+users pass the matching `--env` vars.
+
+**[Kokoro](https://github.com/remsky/Kokoro-FastAPI)**: the more natural of the two.
+
+```bash
+docker run -d --name kokoro -p 127.0.0.1:8880:8880 ghcr.io/remsky/kokoro-fastapi-cpu:latest
+```
+
+| Plugin setting | Env var | Value |
+|---|---|---|
+| Speech engine | `TALKBACK_ENGINE` | `openai` |
+| OpenAI Engine: API base URL | `TALKBACK_OPENAI_URL` | `http://127.0.0.1:8880/v1` |
+| OpenAI Engine: model | `TALKBACK_OPENAI_MODEL` | `kokoro` |
+| OpenAI Engine: voice (optional) | `TALKBACK_OPENAI_VOICE` | e.g. `af_heart`; empty = auto-pick per repo |
+
+`list_voices` then shows Kokoro's voices with their gender (`af_heart`, `bm_george`, ...), and
+each repo auto-picks one like it does on the other engines. Use the `-gpu` image if you have an
+NVIDIA GPU.
+
+**[Piper](https://github.com/OHF-Voice/piper1-gpl)**, via [Speaches](https://github.com/speaches-ai/speaches):
+for weaker machines. Kokoro needs a reasonably fast CPU: on a weak or shared one it can generate
+speech slower than it plays, and lines fall further and further behind. Piper is far lighter and
+runs faster than real time almost anywhere, at some cost in naturalness.
+
+```bash
+docker run -d --name speaches -p 127.0.0.1:8000:8000 ghcr.io/speaches-ai/speaches:latest-cpu
+curl -X POST http://127.0.0.1:8000/v1/models/speaches-ai/piper-en_US-lessac-medium   # download a voice
+```
+
+| Plugin setting | Env var | Value |
+|---|---|---|
+| Speech engine | `TALKBACK_ENGINE` | `openai` |
+| OpenAI Engine: API base URL | `TALKBACK_OPENAI_URL` | `http://127.0.0.1:8000/v1` |
+| OpenAI Engine: model | `TALKBACK_OPENAI_MODEL` | `speaches-ai/piper-en_US-lessac-medium` |
+
+Each Piper model is a single voice, so with Piper you pick the voice through the model and
+`set_voice` has no audible effect. Prefer `-medium` models: the `-high` ones are several times
+slower.
+
+The server doesn't have to run where Claude Code does: any URL it can reach works, for example a
+faster laptop's Kokoro reached from a remote dev box through an SSH port forward.
+
 ## Configuration (env vars)
+
+Plugin users set these through the `/plugin` dialog: each dialog field maps to one variable
+below. Variables without a dialog field (ducking, the audio lock, ElevenLabs fine-tuning) keep
+their defaults unless set in the environment Claude Code is started from, which both install
+routes pass on to the server.
 
 **General**
 
 | Var | Default | Meaning |
 |-----|---------|---------|
 | `TALKBACK_ENGINE` | `sapi` | Which engine to start on: `sapi`, `elevenlabs`, `voicebox`, or `openai`. The built-in voice is always the default — the others are opt-in, and setting an API key alone does **not** switch engines. |
+| `TALKBACK_STARTUP` | `auto` | Voice at session start: `on`, `off`, or `auto` = on, unless neither the active engine nor the built-in voice can play on this machine. With `auto`, one shared configuration stays quiet on machines without the tools. |
+| `TALKBACK_INSTRUCTIONS_FILE` | — | Markdown file that replaces the built-in guidance on when and how to talk; keep it under 3,400 characters (see [below](#how-the-conversational-behavior-works)). |
 | `TALKBACK_MAX_CHARS` | `600` | Hard cap on spoken length — safety net so nothing long is read aloud. |
 | `TALKBACK_NO_AUDIO_LOCK` | (off) | Set to `1` to disable cross-agent coordination and let windows play audio at the same time. |
 | `TALKBACK_STATE_DIR` | `~/.claude-talkback` | Where per-repo voice choices, the audio lock, and ducking journals are stored. |
@@ -358,16 +436,37 @@ gaming, something gentler like `0.4` keeps combat and dialogue audible under the
 
 ## How the conversational behavior works
 
-The server ships **instructions** (surfaced to Claude Code on connect) telling Claude to:
+The server ships **instructions** (surfaced to Claude Code on connect) that set when and how Claude
+talks. Claude picks between the first two levels per turn; `discuss` is only used when you ask:
 
-1. End each top-level response with a short spoken summary — never read code, logs, or long
-   lists aloud, just the gist.
-2. **Don't go silent during long multi-step work** — speak a one-line update at each *milestone*
-   (not every tool call), so you hear progress as it happens instead of only at the end.
-3. Give a spoken heads-up before slow work, then **run it in the background** so its turn ends
-   and you can keep chatting — then speak the result when it finishes.
-4. Keep turns short so you can interrupt between them; use `interrupt:true` to pivot when you talk.
-5. Talk like a collaborator — warm, first person, no filler.
+| Level | When | What you hear |
+|---|---|---|
+| `terse` | quick answers, small results | one short line at the end |
+| `narrate` | multi-step work | a line at the start, one per milestone, the gist at the end |
+| `discuss` | planning, on request only | the reasoning in full sentences, a few at a time |
+
+Fix a level with `/talkback:talk terse` (or `narrate`, `discuss`), or just ask ("keep it short",
+"talk me through it", "only speak when you need me"). `/talkback:talk auto` hands the choice back to
+Claude. `discuss` speaks a lot more text, which counts against an ElevenLabs quota.
+
+At every level, Claude gives a heads-up before slow work and runs it in the background, keeps turns
+short so you can interrupt, and never reads code, paths or tables aloud, only what they mean.
+
+### Your own talking style
+
+The default lives in [`instructions/default.md`](instructions/default.md). Set
+`TALKBACK_INSTRUCTIONS_FILE` (plugin setting: *Talking instructions file*) to a markdown file and
+its text replaces it entirely. The server still adds the tool reference and the on/off state, so
+only write how and when to talk. The easiest start is a copy of the default to edit: other levels, a
+different tone, a fixed language. Point the setting at your copy, not at the installed plugin's
+file, which is replaced on every update.
+
+**Keep the file under 3,400 characters.** Claude Code cuts the combined instructions at 4,096, and
+the end of your file is what gets lost; the server logs a warning when that happens. Claude Code
+versions before 2.1.296 cut at 2,048, which leaves about 1,400 for your file. Put the most
+important rules first.
+
+Raise `TALKBACK_MAX_CHARS` if your style asks for longer spoken passages.
 
 > **Note on "talk to it while it works":** Claude Code is turn-based — while it's blocked on a
 > single foreground operation it isn't running, so there's no true simultaneous chat *within*
