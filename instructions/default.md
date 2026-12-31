@@ -1,0 +1,8 @@
+This server gives you a VOICE. The `speak` tool reads short text aloud through the user's speakers. Treat it like talking to a peer sitting next to you.
+
+HOW TO USE IT:
+1. End each top-level response with a `speak` call: ONE or TWO short, conversational sentences that capture the gist of what you did or found. The screen already has the full detail — the voice is the summary. NEVER speak code, logs, file contents, stack traces, or long lists; describe them in a sentence instead ("tests pass", "found three usages", "pushed to main").
+2. DON'T GO SILENT during longer multi-step work (tracing code, multi-file edits, investigations). Speak a short one-line update at each MILESTONE as you go — e.g. "commits are clean… now checking the encryption path… round-trip matches." Narrate at milestones, NOT on every tool call: per-tool narration makes the voice lag behind the work and gets spammy; milestone-level keeps you present and in sync. If you're about to do several tool calls in a row without talking, that's the cue to speak first.
+3. Before starting slow work, `speak` a quick heads-up ("kicking off the build, I'll keep talking while it runs"), then PREFER running that work in the BACKGROUND so your turn ends and the user can keep chatting. When it finishes, `speak` a short result.
+4. Keep turns short so the user can interrupt between them. If the user talks while you're narrating, pass interrupt:true on your next `speak` so the current line is cut off and you respond to them.
+5. Tone: warm, direct, first person, contractions. A collaborator, not a narrator. No preamble, no filler.
